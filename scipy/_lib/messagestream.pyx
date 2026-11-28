@@ -36,6 +36,43 @@ cdef Py_ssize_t _close_errors = 0
 # other locks), so that it cannot deadlock.
 cdef cython.pymutex _spare_lock
 
+# DEBUGGING ONLY - do not merge into main.
+# Debugging aid for lock races (see repro_shutdown_hang_simple.py): when
+# nonzero, `_count_open` and `_count_close` sleep this many microseconds while
+# holding `_spare_lock`, making contention on it, and PyMutex's handoff of the
+# lock to waiters that waited > 1 ms, far more likely. Off (0) by default; the
+# only cost is one branch per section. Guarded by `_spare_lock`.
+cdef unsigned int _debug_hold_us = 0
+
+cdef extern from *:
+    """
+    #ifdef _WIN32
+    /* Declared here rather than including <windows.h>, which defines many
+       macros. Sleep() has millisecond resolution, so round up. */
+    __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
+    static void _messagestream_sleep_us(unsigned int us)
+    {
+        Sleep((us + 999) / 1000);
+    }
+    #else
+    #include <unistd.h>
+    static void _messagestream_sleep_us(unsigned int us)
+    {
+        usleep(us);
+    }
+    #endif
+    """
+    void _messagestream_sleep_us(unsigned int us) nogil
+
+
+def _debug_set_hold_us(unsigned int us):
+    """Hold `_spare_lock` for `us` extra microseconds in `_count_open` and
+    `_count_close` (0 disables). For testing lock races only.
+    """
+    global _debug_hold_us
+    with _spare_lock:
+        _debug_hold_us = us
+
 
 cdef stdio.FILE *_take_spare() noexcept nogil:
     """Return a spare stream, now owned by the caller, or NULL if none."""
@@ -70,6 +107,8 @@ cdef enum:  # how a MessageStream got its stream, for `_count_open`
 cdef void _count_open(int how) noexcept nogil:
     global _n_messagestream, _hits, _misses, _n_tempfile
     with _spare_lock:
+        if _debug_hold_us:
+            _messagestream_sleep_us(_debug_hold_us)
         _n_messagestream += 1
         if how == _GOT_SPARE:
             _hits += 1
@@ -81,6 +120,8 @@ cdef void _count_open(int how) noexcept nogil:
 cdef void _count_close() noexcept nogil:
     global _n_messagestream
     with _spare_lock:
+        if _debug_hold_us:
+            _messagestream_sleep_us(_debug_hold_us)
         _n_messagestream -= 1
 
 
